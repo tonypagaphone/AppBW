@@ -59,6 +59,18 @@ if st.button("Generar revisión"):
             f"{resumen['nuevos']} quedaron registradas por primera vez en DiaFijo."
         )
         st.dataframe(revision, use_container_width=True)
+        with st.expander("🔍 Detalle: por qué entró cada línea"):
+            st.caption(
+                "Día fijo = día de su última recarga/activación (29-31 → 28). "
+                "Las reactivaciones no cambian el día."
+            )
+            st.dataframe(resumen["detalle"], use_container_width=True)
+            st.download_button(
+                "⬇️ Descargar detalle (CSV)",
+                data=resumen["detalle"].to_csv(index=False).encode("utf-8"),
+                file_name=f"detalle_revision_{fecha_revision}.csv",
+                mime="text/csv",
+            )
         st.download_button(
             label="📄 Descargar revisión (Excel)",
             data=archivo,

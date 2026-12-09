@@ -87,6 +87,13 @@ def _norm(serie):
     return s.mask(s.str.lower().isin(["nan", "none", "<na>"]), "").astype(object)
 
 
+def _fecha_txt(fecha):
+    if fecha is None or pd.isna(fecha):
+        return ""
+    fecha = pd.Timestamp(fecha)
+    return "sin fecha" if fecha.year == 1900 else str(fecha.date())
+
+
 def _norm_valor(valor):
     return _norm(pd.Series([valor])).iloc[0]
 
@@ -116,16 +123,23 @@ def _limpiar_hoja(df):
     return df.dropna(how="all").reset_index(drop=True)
 
 
-def _max_por_identificador(df, col_fecha):
-    """Diccionarios msisdn -> fecha máxima e iccid -> fecha máxima."""
+def _max_por_identificador(df, col_fecha, sin_fecha=None):
+    """Diccionarios msisdn -> fecha máxima e iccid -> fecha máxima.
+
+    Renglones sin fecha válida se descartan, o se cuentan con `sin_fecha`.
+    """
     df = _limpiar_hoja(df)
-    if df.empty or col_fecha not in df.columns:
+    if df.empty:
         return {}, {}
+    fechas = _a_fecha(df[col_fecha]) if col_fecha in df.columns else pd.Series(pd.NaT, index=df.index)
     t = pd.DataFrame({
         "msisdn": _norm(_col(df, "msisdn")),
         "iccid": _norm(_col(df, "iccid")),
-        "fecha": _a_fecha(df[col_fecha]),
-    }).dropna(subset=["fecha"])
+        "fecha": fechas,
+    })
+    if sin_fecha is not None:
+        t["fecha"] = t["fecha"].fillna(pd.Timestamp(sin_fecha))
+    t = t.dropna(subset=["fecha"])
     por_msisdn = t[t["msisdn"] != ""].groupby("msisdn")["fecha"].max().to_dict()
     por_iccid = t[t["iccid"] != ""].groupby("iccid")["fecha"].max().to_dict()
     return por_msisdn, por_iccid
@@ -273,7 +287,9 @@ def estado_lineas(data, dia_fijo_df):
     lineas["diaFacturacion"] = lineas["codigoDistribuidora"].map(lambda c: mapa_dia.get(c) if c else None)
 
     # Estado: canceladas, no procede y última reactivación
-    mapa_cancel = _max_por_identificador(data["cancelations"], "fechaCancelacion")
+    # Una cancelación sin fecha legible cuenta como cancelada (como en el flujo
+    # original), salvo que haya una reactivación registrada.
+    mapa_cancel = _max_por_identificador(data["cancelations"], "fechaCancelacion", sin_fecha="1900-01-01")
     mapa_np = _max_por_identificador(data["no_procede_base"], "fechaRenovacionServicio")
     mapa_react = _max_por_identificador(data["reactivaciones_df"], "fechaRenovacionServicio")
 
@@ -364,9 +380,9 @@ def _seleccionar_revision(lineas, first_day):
         "VIERNES": lunes_anterior + timedelta(days=4),
     }
 
-    filas, asignaciones = [], []
+    filas, asignaciones, detalle = [], [], []
     if lineas.empty:
-        return pd.DataFrame(columns=COLUMNAS_REVISION), asignaciones
+        return pd.DataFrame(columns=COLUMNAS_REVISION), asignaciones, pd.DataFrame()
 
     activas = lineas[~lineas["cancelada"] & ~lineas["noProcede"]]
     for _, l in activas.iterrows():
@@ -404,6 +420,19 @@ def _seleccionar_revision(lineas, first_day):
                 "fechaFacturacion": dias_a_fechas[l["diaFacturacion"]].date(),
                 "codigoDistribuidora": l["codigoDistribuidora"],
             })
+            detalle.append({
+                "msisdn": l["msisdn"],
+                "nombre": l["nombre"],
+                "fechaRenovacionServicio": dia.date(),
+                "diaFijo": dia_asignado,
+                "diaFijoYaGuardado": "no" if l["diaNuevo"] else "si",
+                "ultimaRecarga": _fecha_txt(l["ultimaRecarga"]),
+                "tipoUltimaRecarga": l["origenRecarga"],
+                "reactivacion": _fecha_txt(l["fechaReactivacion"]),
+                "cancelacion": _fecha_txt(l["fechaCancelacion"]),
+                "noProcede": _fecha_txt(l["fechaNoProcede"]),
+                "diaFacturacion": l["diaFacturacion"],
+            })
             asignaciones.append({
                 "pos": l["posDiaFijo"],
                 "msisdn": l["msisdn"],
@@ -416,9 +445,11 @@ def _seleccionar_revision(lineas, first_day):
             break
 
     revision = pd.DataFrame(filas, columns=COLUMNAS_REVISION)
+    detalle = pd.DataFrame(detalle)
     if not revision.empty:
         revision = revision.drop_duplicates(subset=["msisdn"], keep="last")
-    return revision, asignaciones
+        detalle = detalle.drop_duplicates(subset=["msisdn"], keep="last")
+    return revision, asignaciones, detalle
 
 
 def _aplicar_asignaciones(dia_fijo_df, asignaciones):
@@ -460,7 +491,7 @@ def generar_revision_fija(first_renewal_day):
     dia_fijo_df = cargar_dia_fijo(spreadsheet)
 
     lineas = estado_lineas(data, dia_fijo_df)
-    revision, asignaciones = _seleccionar_revision(lineas, first_renewal_day)
+    revision, asignaciones, detalle = _seleccionar_revision(lineas, first_renewal_day)
 
     dia_fijo_actualizado, cambios = _aplicar_asignaciones(dia_fijo_df, asignaciones)
     if cambios:
@@ -474,6 +505,7 @@ def generar_revision_fija(first_renewal_day):
     resumen = {
         "lineas": len(revision),
         "nuevos": sum(1 for a in asignaciones if a["pos"] is None or pd.isna(a["pos"])),
+        "detalle": detalle,
     }
     return buffer, revision, resumen
 
@@ -545,7 +577,7 @@ def generar_no_recargar(fecha=None):
 
 def _describir(l):
     if l["cancelada"]:
-        estado = f"Cancelada (desde {l['fechaCancelacion'].date()})"
+        estado = f"Cancelada (desde {_fecha_txt(l['fechaCancelacion'])})"
     elif l["noProcede"]:
         estado = f"No procede (ciclo {l['fechaNoProcede'].date()})"
     else:
@@ -568,7 +600,9 @@ def _describir(l):
         "proximaRecarga": str(proxima.date()) if proxima is not None else "",
         "origenDia": l["origenDia"],
         "ultimaRecarga": f"{l['origenRecarga']} {l['ultimaRecarga'].date()}",
-        "ultimaReactivacion": str(l["fechaReactivacion"].date()) if pd.notna(l["fechaReactivacion"]) else "",
+        "ultimaReactivacion": _fecha_txt(l["fechaReactivacion"]),
+        "ultimaCancelacion": _fecha_txt(l["fechaCancelacion"]),
+        "ultimoNoProcede": _fecha_txt(l["fechaNoProcede"]),
         "estado": estado,
     }
 
