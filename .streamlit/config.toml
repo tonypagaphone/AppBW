@@ -1,9 +1,8 @@
 [theme]
-backgroundColor="#5e5e5e"
-secondaryBackgroundColor="#434343"
-textColor="#f77100"
+# Colores del flujo de PRUEBA (día fijo): azul marino con texto turquesa.
+# La app original usa fondo gris #5e5e5e y texto naranja #f77100.
+primaryColor="#00c2a8"
+backgroundColor="#1f3b4d"
+secondaryBackgroundColor="#16303f"
+textColor="#7fdbff"
 font="serif"
-
-
-
-
