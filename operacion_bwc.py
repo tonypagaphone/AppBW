@@ -40,6 +40,19 @@ def convertir_a_excel(df):
     output.seek(0)
     return output
 
+def nombre_base():
+    """Google Sheet a usar. Por defecto "BaseOperativa".
+
+    En los secrets de Streamlit se puede poner SHEET_KEY (el ID que aparece en
+    la URL del Sheet) o SHEET_NAME (el nombre exacto) para usar otra copia.
+    """
+    try:
+        if st.secrets.get("SHEET_KEY"):
+            return f"ID {st.secrets['SHEET_KEY']}"
+        return st.secrets.get("SHEET_NAME", "BaseOperativa")
+    except Exception:
+        return "BaseOperativa"
+
 def cargar_base_operativa():
     # Autenticación
     scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
@@ -49,8 +62,11 @@ def cargar_base_operativa():
     )
     client = gspread.authorize(creds)
 
-    # Abrir archivo
-    sheet = client.open("BaseOperativa")
+    # Abrir archivo (por defecto "BaseOperativa"; ver nombre_base)
+    if st.secrets.get("SHEET_KEY"):
+        sheet = client.open_by_key(st.secrets["SHEET_KEY"])
+    else:
+        sheet = client.open(st.secrets.get("SHEET_NAME", "BaseOperativa"))
 
     # Leer todas las hojas necesarias como DataFrames
     si_procede_base = get_as_dataframe(sheet.worksheet("Si procede"), dtype=str)

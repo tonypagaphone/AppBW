@@ -8,10 +8,12 @@ from operacion_fija import (
     generar_revision_fija,
     hoy_mx,
 )
+from operacion_bwc import nombre_base
 
 st.set_page_config(page_title="BWC - Recarga día fijo", layout="centered")
 
 st.title("📅 Recarga automática en día fijo")
+st.sidebar.caption(f"📄 Google Sheet: **{nombre_base()}**")
 st.caption(
     "Flujo nuevo, separado del original. Solo lee BaseOperativa; la única hoja "
     "que escribe es **DiaFijo** (se crea sola si no existe)."

@@ -1,5 +1,5 @@
 import streamlit as st
-from operacion_bwc import consultar_linea, cancelar_linea, guardar_df, cargar_base_operativa, buscar_linea, calcular_fecha_facturacion, generar_archivo_revision, procesar_facturacion, actualizar_activaciones, procesar_recargas_dia, convertir_a_excel
+from operacion_bwc import nombre_base, consultar_linea, cancelar_linea, guardar_df, cargar_base_operativa, buscar_linea, calcular_fecha_facturacion, generar_archivo_revision, procesar_facturacion, actualizar_activaciones, procesar_recargas_dia, convertir_a_excel
 import pandas as pd
 import pytz
 from datetime import datetime, timedelta, date
@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, date
 st.set_page_config(page_title="Sistema BWC", layout="centered")
 
 st.title("📊 Sistema de Operaciones BWC")
+st.sidebar.caption(f"📄 Google Sheet: **{nombre_base()}**")
 
 # === SECCIÓN: CONSULTA Y REGISTRO RÁPIDO ===
 st.header("🔎 Consulta")
