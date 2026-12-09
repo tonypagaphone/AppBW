@@ -3,7 +3,6 @@ import pandas as pd
 from datetime import timedelta
 
 from operacion_fija import (
-    FECHA_INICIO,
     consultar_dia_fijo,
     generar_no_recargar,
     generar_revision_fija,
@@ -18,16 +17,10 @@ st.caption(
     "que escribe es **DiaFijo** (se crea sola si no existe)."
 )
 
-with st.expander("⚙️ Configuración"):
-    fecha_inicio = st.date_input(
-        "Inicio del esquema de día fijo",
-        value=FECHA_INICIO,
-        help=(
-            "Activaciones y reactivaciones a partir de esta fecha toman su propio día "
-            "como día fijo. Las líneas anteriores sin día fijo usan una última vez la "
-            "regla de +29 días y ese día queda fijo. Los días 29, 30 y 31 se fuerzan a 28."
-        ),
-    )
+st.info(
+    "Cada línea se recarga el mismo día del mes de su último movimiento "
+    "(recarga, activación o reactivación). Los días 29, 30 y 31 se fuerzan a 28."
+)
 
 st.markdown("---")
 
@@ -37,7 +30,7 @@ identificador = st.text_input("MSISDN o ICCID", key="fijo_consulta").strip()
 if st.button("Consultar"):
     if identificador:
         with st.spinner("Buscando..."):
-            info = consultar_dia_fijo(identificador, fecha_inicio)
+            info = consultar_dia_fijo(identificador)
         if info:
             st.table(pd.DataFrame(info.items(), columns=["Campo", "Valor"]).set_index("Campo"))
         else:
@@ -58,10 +51,10 @@ if st.button("Generar revisión"):
     if fecha_revision:
         st.session_state.fijo_fecha_revision = fecha_revision
         with st.spinner("Generando archivo..."):
-            archivo, revision, resumen = generar_revision_fija(fecha_revision, fecha_inicio)
+            archivo, revision, resumen = generar_revision_fija(fecha_revision)
         st.success(
             f"✅ {resumen['lineas']} líneas en la ventana. "
-            f"{resumen['transicion']} quedaron con día fijo nuevo (transición)."
+            f"{resumen['nuevos']} quedaron registradas por primera vez en DiaFijo."
         )
         st.dataframe(revision, use_container_width=True)
         st.download_button(
@@ -77,10 +70,11 @@ st.markdown("---")
 
 # === NO RECARGAR ===
 st.header("🚫 Líneas que NO se deben recargar")
-fecha_nr = st.date_input("Fecha de recarga", value=hoy_mx() + timedelta(days=1), key="fijo_fecha_nr")
+st.caption("Se genera un día antes: por defecto muestra las recargas de MAÑANA para quitarlas a tiempo.")
+fecha_nr = st.date_input("Fecha de la recarga a revisar", value=hoy_mx() + timedelta(days=1), key="fijo_fecha_nr")
 if st.button("Generar lista"):
     with st.spinner("Buscando no procede y canceladas..."):
-        nombre_archivo, salida, archivo = generar_no_recargar(fecha_nr, fecha_inicio)
+        nombre_archivo, salida, archivo = generar_no_recargar(fecha_nr)
     if salida.empty:
         st.success("No hay líneas para quitar de la recarga en esa fecha.")
     else:

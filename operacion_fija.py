@@ -7,17 +7,17 @@ Solo LEE las hojas de BaseOperativa y la única hoja en la que ESCRIBE es
 
 Reglas:
 - El día fijo de cada línea va de 1 a 28 (29, 30 y 31 se fuerzan a 28).
-- Líneas que ya existían (último movimiento antes de FECHA_INICIO) y que aún no
-  tienen día fijo: se usa por última vez la regla anterior (última fecha + 29
-  días). Cuando entran en una revisión, ese día del mes queda fijo.
-- Activaciones / reactivaciones a partir de FECHA_INICIO: el día fijo es el día
-  de la activación / reactivación (primera recarga al mes siguiente).
+- Día fijo = día del mes de su último movimiento (recarga, activación o
+  reactivación). Ej.: recargada el 24-nov -> se recarga el 24 de cada mes.
+  Se guarda en DiaFijo cuando la línea entra por primera vez en una revisión.
+- Una reactivación posterior a la asignación cambia el día fijo al de la
+  reactivación.
 - "No procede": la línea queda fuera de las revisiones hasta que se reactive.
 - Canceladas: fuera de las revisiones mientras la cancelación sea posterior a
   su última reactivación; aparecen cada mes en el reporte de "no recargar".
 """
 
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 import io
 
 import gspread
@@ -28,15 +28,12 @@ from unidecode import unidecode
 
 from operacion_bwc import cargar_base_operativa, guardar_df, convertir_a_excel
 
-# Fecha a partir de la cual las activaciones/reactivaciones toman su propio día
-# como día fijo. Se puede cambiar aquí o desde la página de Streamlit.
-FECHA_INICIO = date(2026, 12, 9)
-
 HOJA_DIA_FIJO = "DiaFijo"
 COLUMNAS_DIA_FIJO = ["msisdn", "iccid", "diaRecarga", "origen", "fechaAsignacion", "ultimaRevision"]
 
 DIA_MAXIMO = 28
 DIAS_MINIMOS_ENTRE_RECARGAS = 20
+DIAS_MAXIMOS_PRIMERA_RECARGA = 40
 
 ZONA_MX = pytz.timezone("America/Mexico_City")
 
@@ -203,9 +200,8 @@ def _eventos(df, col_fecha, origen):
     })
 
 
-def estado_lineas(data, dia_fijo_df, fecha_inicio=FECHA_INICIO):
+def estado_lineas(data, dia_fijo_df):
     """Una fila por línea con su último movimiento, día fijo y estado."""
-    fecha_inicio = pd.Timestamp(fecha_inicio).normalize()
 
     eventos = pd.concat([
         _eventos(data["activations"], "fechaActivacion", "activacion"),
@@ -289,23 +285,22 @@ def estado_lineas(data, dia_fijo_df, fecha_inicio=FECHA_INICIO):
         asig_guardada = _a_fecha(pd.Series([guardado["fechaAsignacion"]])).iloc[0] if guardado is not None else pd.NaT
         rev_guardada = _a_fecha(pd.Series([guardado["ultimaRevision"]])).iloc[0] if guardado is not None else pd.NaT
 
-        es_alta = origen in ("activacion", "reactivacion") and fecha >= fecha_inicio
-        if es_alta and (guardado is None or pd.isna(asig_guardada) or fecha > asig_guardada):
-            # Activación / reactivación nueva: su propio día manda.
-            dias.append(dia_fijo_de(fecha))
-            origenes.append(origen)
-            fechas_asig.append(fecha)
-            nuevos.append(True)
-        elif guardado is not None and pd.notna(pd.to_numeric(guardado["diaRecarga"], errors="coerce")):
+        tiene_guardado = guardado is not None and pd.notna(pd.to_numeric(guardado["diaRecarga"], errors="coerce"))
+        reactivada_despues = (
+            origen == "reactivacion" and tiene_guardado
+            and (pd.isna(asig_guardada) or fecha > asig_guardada)
+        )
+        if tiene_guardado and not reactivada_despues:
             dias.append(int(pd.to_numeric(guardado["diaRecarga"])))
             origenes.append(guardado["origen"])
             fechas_asig.append(asig_guardada)
             nuevos.append(False)
         else:
-            # Transición: aún sin día fijo; le toca con la regla anterior.
-            dias.append(None)
-            origenes.append("transicion")
-            fechas_asig.append(pd.NaT)
+            # Sin día fijo (o reactivada después de asignarlo): el día del mes
+            # de su último movimiento (recarga, activación o reactivación).
+            dias.append(dia_fijo_de(fecha))
+            origenes.append(origen)
+            fechas_asig.append(fecha)
             nuevos.append(True)
         ult_rev.append(rev_guardada)
         posiciones.append(pos)
@@ -316,15 +311,18 @@ def estado_lineas(data, dia_fijo_df, fecha_inicio=FECHA_INICIO):
     lineas["ultimaRevision"] = pd.to_datetime(pd.Series(ult_rev, index=lineas.index, dtype=object))
     lineas["posDiaFijo"] = pd.Series(posiciones, index=lineas.index, dtype=object)
     lineas["diaNuevo"] = nuevos
-    lineas["proximaTransicion"] = lineas["ultimaFecha"] + timedelta(days=29)
     return lineas.reset_index(drop=True)
 
 
-def _dia_efectivo(fila):
-    """Día fijo guardado/calculado; si está en transición, el que le quedaría."""
-    if fila["diaRecarga"] is not None and pd.notna(fila["diaRecarga"]):
-        return int(fila["diaRecarga"])
-    return dia_fijo_de(fila["proximaTransicion"])
+def _proxima_fecha(dia_recarga, despues_de):
+    """Primera fecha con ese día del mes al menos DIAS_MINIMOS después de `despues_de`."""
+    base = pd.Timestamp(despues_de).normalize()
+    for meses in range(0, 3):
+        mes = base + pd.DateOffset(months=meses)
+        candidata = pd.Timestamp(year=mes.year, month=mes.month, day=int(dia_recarga))
+        if (candidata - base).days >= DIAS_MINIMOS_ENTRE_RECARGAS:
+            return candidata
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -354,23 +352,21 @@ def _seleccionar_revision(lineas, first_day):
             if l["diaFacturacion"] not in BILLING_DAY_INCLUSIONS[i]:
                 continue
 
-            if l["diaRecarga"] is not None and pd.notna(l["diaRecarga"]):
-                if dia.day != int(l["diaRecarga"]):
-                    continue
-                if (dia - l["ultimaFecha"]).days < DIAS_MINIMOS_ENTRE_RECARGAS:
-                    continue
-                rev = l["ultimaRevision"]
-                if pd.notna(rev) and rev != dia and (dia - rev).days < DIAS_MINIMOS_ENTRE_RECARGAS:
-                    continue
-                dia_asignado = int(l["diaRecarga"])
-                origen = l["origenDia"]
-                fecha_asig = l["fechaAsignacion"]
-            else:
-                if dia != l["proximaTransicion"]:
-                    continue
-                dia_asignado = dia_fijo_de(dia)
-                origen = "transicion"
-                fecha_asig = dia
+            if dia.day != int(l["diaRecarga"]):
+                continue
+            dias_desde = (dia - l["ultimaFecha"]).days
+            if dias_desde < DIAS_MINIMOS_ENTRE_RECARGAS:
+                continue
+            # Sin día fijo guardado: solo la recarga inmediata siguiente a su
+            # último movimiento (evita revivir líneas con historial viejo).
+            if l["diaNuevo"] and dias_desde > DIAS_MAXIMOS_PRIMERA_RECARGA:
+                continue
+            rev = l["ultimaRevision"]
+            if pd.notna(rev) and rev != dia and (dia - rev).days < DIAS_MINIMOS_ENTRE_RECARGAS:
+                continue
+            dia_asignado = int(l["diaRecarga"])
+            origen = l["origenDia"]
+            fecha_asig = l["fechaAsignacion"]
 
             filas.append({
                 "nombre": unidecode(str(l["nombre"])) if pd.notna(l["nombre"]) else "",
@@ -427,7 +423,7 @@ def _aplicar_asignaciones(dia_fijo_df, asignaciones):
     return df, cambios
 
 
-def generar_revision_fija(first_renewal_day, fecha_inicio=FECHA_INICIO):
+def generar_revision_fija(first_renewal_day):
     """Genera el Excel de revisión (mismas columnas que el flujo original).
 
     Solo escribe en la hoja DiaFijo.
@@ -436,7 +432,7 @@ def generar_revision_fija(first_renewal_day, fecha_inicio=FECHA_INICIO):
     spreadsheet = data["spreadsheet"]
     dia_fijo_df = cargar_dia_fijo(spreadsheet)
 
-    lineas = estado_lineas(data, dia_fijo_df, fecha_inicio)
+    lineas = estado_lineas(data, dia_fijo_df)
     revision, asignaciones = _seleccionar_revision(lineas, first_renewal_day)
 
     dia_fijo_actualizado, cambios = _aplicar_asignaciones(dia_fijo_df, asignaciones)
@@ -450,8 +446,7 @@ def generar_revision_fija(first_renewal_day, fecha_inicio=FECHA_INICIO):
 
     resumen = {
         "lineas": len(revision),
-        "transicion": sum(1 for a in asignaciones
-                          if a["origen"] == "transicion" and (a["pos"] is None or pd.isna(a["pos"]))),
+        "nuevos": sum(1 for a in asignaciones if a["pos"] is None or pd.isna(a["pos"])),
     }
     return buffer, revision, resumen
 
@@ -468,7 +463,7 @@ def _seleccionar_no_recargar(data, lineas, fecha):
     if not lineas.empty:
         canceladas = lineas[lineas["cancelada"] & (lineas["fechaCancelacion"] <= fecha)]
         for _, l in canceladas.iterrows():
-            if _dia_efectivo(l) == fecha.day:
+            if int(l["diaRecarga"]) == fecha.day:
                 filas.append({
                     "icc_id": l["iccid"],
                     "msisdn": l["msisdn"],
@@ -497,7 +492,7 @@ def _seleccionar_no_recargar(data, lineas, fecha):
     return salida
 
 
-def generar_no_recargar(fecha=None, fecha_inicio=FECHA_INICIO):
+def generar_no_recargar(fecha=None):
     """Líneas que NO deben recargarse en `fecha` (por defecto, mañana).
 
     Solo lectura: no modifica ninguna hoja.
@@ -506,7 +501,7 @@ def generar_no_recargar(fecha=None, fecha_inicio=FECHA_INICIO):
         fecha = hoy_mx() + timedelta(days=1)
     data = cargar_base_operativa()
     dia_fijo_df = cargar_dia_fijo(data["spreadsheet"])
-    lineas = estado_lineas(data, dia_fijo_df, fecha_inicio)
+    lineas = estado_lineas(data, dia_fijo_df)
     salida = _seleccionar_no_recargar(data, lineas, fecha)
     nombre_archivo = f"No_recargar_{pd.Timestamp(fecha).date()}.xlsx"
     return nombre_archivo, salida, convertir_a_excel(salida)
@@ -524,13 +519,10 @@ def _describir(l):
     else:
         estado = "Activa"
 
-    if l["diaRecarga"] is not None and pd.notna(l["diaRecarga"]):
-        dia = f"{int(l['diaRecarga'])} de cada mes"
-        if l["diaNuevo"]:
-            dia += " (se guardará en la próxima revisión)"
-    else:
-        dia = (f"Pendiente: con la regla anterior le toca el {l['proximaTransicion'].date()}; "
-               f"después quedará fijo el día {dia_fijo_de(l['proximaTransicion'])}")
+    dia = f"{int(l['diaRecarga'])} de cada mes"
+    if l["diaNuevo"]:
+        dia += " (se guardará en la próxima revisión)"
+    proxima = _proxima_fecha(l["diaRecarga"], l["ultimaFecha"])
 
     return {
         "nombre": l["nombre"],
@@ -539,19 +531,20 @@ def _describir(l):
         "codigoDistribuidora": l["codigoDistribuidora"],
         "diaFacturacion": l["diaFacturacion"],
         "diaRecarga": dia,
+        "proximaRecarga": str(proxima.date()) if proxima is not None else "",
         "origenDia": l["origenDia"],
         "ultimoMovimiento": f"{l['ultimoOrigen']} {l['ultimaFecha'].date()}",
         "estado": estado,
     }
 
 
-def consultar_dia_fijo(identificador, fecha_inicio=FECHA_INICIO):
+def consultar_dia_fijo(identificador):
     ident = _norm_valor(identificador)
     if not ident:
         return None
     data = cargar_base_operativa()
     dia_fijo_df = cargar_dia_fijo(data["spreadsheet"])
-    lineas = estado_lineas(data, dia_fijo_df, fecha_inicio)
+    lineas = estado_lineas(data, dia_fijo_df)
     if lineas.empty:
         return None
     encontradas = lineas[(lineas["msisdn"] == ident) | (lineas["iccid"] == ident)]
