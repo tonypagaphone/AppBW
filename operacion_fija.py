@@ -10,8 +10,10 @@ Reglas:
 - Día fijo = día del mes de su último movimiento (recarga, activación o
   reactivación). Ej.: recargada el 24-nov -> se recarga el 24 de cada mes.
   Se guarda en DiaFijo cuando la línea entra por primera vez en una revisión.
-- Una reactivación posterior a la asignación cambia el día fijo al de la
-  reactivación.
+- El día fijo NUNCA cambia: si una línea se cancela/no procede y luego se
+  reactiva (ej. el día 5), vuelve a su día fijo (ej. el 28 siguiente).
+  La reactivación queda registrada en la hoja Reactivaciones (flujo original)
+  para cobrarla.
 - "No procede": la línea queda fuera de las revisiones hasta que se reactive.
 - Canceladas: fuera de las revisiones mientras la cancelación sea posterior a
   su última reactivación; aparecen cada mes en el reporte de "no recargar".
@@ -228,8 +230,19 @@ def estado_lineas(data, dia_fijo_df):
         for m, i in zip(eventos["msisdn"], eventos["iccid"])
     ]
 
+    # La app registra cada reactivación también en Renewals con la misma fecha:
+    # ese renglón es la reactivación, no una recarga del ciclo.
+    es_react = eventos["origen"] == "reactivacion"
+    llaves_react = set(zip(eventos.loc[es_react, "llave"], eventos.loc[es_react, "fecha"]))
+    duplicado = [(o == "recarga" and (k, f) in llaves_react)
+                 for o, k, f in zip(eventos["origen"], eventos["llave"], eventos["fecha"])]
+    eventos = eventos[~pd.Series(duplicado, index=eventos.index)]
+
     eventos = eventos.sort_values(["fecha", "prioridad"], kind="stable")
     ultimos = eventos.groupby("llave", sort=False).tail(1).set_index("llave")
+    # Última recarga/activación (sin contar reactivaciones): de aquí sale el día fijo.
+    recargas = eventos[eventos["origen"] != "reactivacion"]
+    ult_rec = recargas.groupby("llave", sort=False).tail(1).set_index("llave")
     # Datos descriptivos: el último valor no vacío de cada columna.
     datos = eventos.groupby("llave", sort=False)[["nombre", "fechaActivacion", "codigoDistribuidora"]].last()
 
@@ -241,6 +254,11 @@ def estado_lineas(data, dia_fijo_df):
         "ultimaFecha": ultimos["fecha"],
         "ultimoOrigen": ultimos["origen"],
     })
+    lineas["ultimaRecarga"] = ult_rec["fecha"].reindex(lineas.index)
+    lineas["origenRecarga"] = ult_rec["origen"].reindex(lineas.index)
+    sin_recarga = lineas["ultimaRecarga"].isna()
+    lineas.loc[sin_recarga, "ultimaRecarga"] = lineas.loc[sin_recarga, "ultimaFecha"]
+    lineas.loc[sin_recarga, "origenRecarga"] = lineas.loc[sin_recarga, "ultimoOrigen"]
     lineas = lineas.join(datos)
 
     # Día de facturación de la distribuidora
@@ -272,32 +290,36 @@ def estado_lineas(data, dia_fijo_df):
         lineas["fechaReactivacion"] >= lineas["fechaCancelacion"]
     )
     lineas["cancelada"] = lineas["fechaCancelacion"].notna() & ~reactivada_despues
-    lineas["noProcede"] = lineas["fechaNoProcede"].notna() & (
-        lineas["fechaNoProcede"] >= lineas["ultimaFecha"]
+    # No procede: su ciclo es posterior a la última recarga y no hubo una
+    # reactivación para ese ciclo (desde ~1 mes antes del ciclo en adelante).
+    reactivada_ciclo = lineas["fechaReactivacion"].notna() & (
+        lineas["fechaReactivacion"] > lineas["fechaNoProcede"] - timedelta(days=DIA_MAXIMO)
+    )
+    lineas["noProcede"] = (
+        lineas["fechaNoProcede"].notna()
+        & (lineas["fechaNoProcede"] >= lineas["ultimaRecarga"])
+        & ~reactivada_ciclo
     )
 
     # Día fijo
     indice = _indice_dia_fijo(dia_fijo_df)
     dias, origenes, fechas_asig, ult_rev, posiciones, nuevos = [], [], [], [], [], []
-    for m, i, fecha, origen in zip(lineas["msisdn"], lineas["iccid"], lineas["ultimaFecha"], lineas["ultimoOrigen"]):
+    for m, i, fecha, origen in zip(lineas["msisdn"], lineas["iccid"], lineas["ultimaRecarga"], lineas["origenRecarga"]):
         pos = _buscar_dia_fijo(indice, m, i)
         guardado = dia_fijo_df.iloc[pos] if pos is not None else None
         asig_guardada = _a_fecha(pd.Series([guardado["fechaAsignacion"]])).iloc[0] if guardado is not None else pd.NaT
         rev_guardada = _a_fecha(pd.Series([guardado["ultimaRevision"]])).iloc[0] if guardado is not None else pd.NaT
 
+        # El día fijo no cambia nunca (ni con cancelación + reactivación).
         tiene_guardado = guardado is not None and pd.notna(pd.to_numeric(guardado["diaRecarga"], errors="coerce"))
-        reactivada_despues = (
-            origen == "reactivacion" and tiene_guardado
-            and (pd.isna(asig_guardada) or fecha > asig_guardada)
-        )
-        if tiene_guardado and not reactivada_despues:
+        if tiene_guardado:
             dias.append(int(pd.to_numeric(guardado["diaRecarga"])))
             origenes.append(guardado["origen"])
             fechas_asig.append(asig_guardada)
             nuevos.append(False)
         else:
-            # Sin día fijo (o reactivada después de asignarlo): el día del mes
-            # de su último movimiento (recarga, activación o reactivación).
+            # Sin día fijo: el día del mes de su última recarga/activación
+            # (solo si nunca tuvo una, el de su reactivación).
             dias.append(dia_fijo_de(fecha))
             origenes.append(origen)
             fechas_asig.append(fecha)
@@ -354,12 +376,17 @@ def _seleccionar_revision(lineas, first_day):
 
             if dia.day != int(l["diaRecarga"]):
                 continue
-            dias_desde = (dia - l["ultimaFecha"]).days
-            if dias_desde < DIAS_MINIMOS_ENTRE_RECARGAS:
+            # Después de su último movimiento (si se reactivó ese mismo día, ya
+            # quedó recargada: le toca el mes siguiente).
+            if dia <= l["ultimaFecha"]:
+                continue
+            # Al menos ~20 días desde su última recarga del ciclo. Una
+            # reactivación NO mueve la fecha: vuelve a su día fijo.
+            if (dia - l["ultimaRecarga"]).days < DIAS_MINIMOS_ENTRE_RECARGAS:
                 continue
             # Sin día fijo guardado: solo la recarga inmediata siguiente a su
             # último movimiento (evita revivir líneas con historial viejo).
-            if l["diaNuevo"] and dias_desde > DIAS_MAXIMOS_PRIMERA_RECARGA:
+            if l["diaNuevo"] and (dia - l["ultimaFecha"]).days > DIAS_MAXIMOS_PRIMERA_RECARGA:
                 continue
             rev = l["ultimaRevision"]
             if pd.notna(rev) and rev != dia and (dia - rev).days < DIAS_MINIMOS_ENTRE_RECARGAS:
@@ -472,12 +499,17 @@ def _seleccionar_no_recargar(data, lineas, fecha):
                     "motivo": "Cancelada",
                 })
 
-    # No procede: solo en la fecha de su ciclo.
+    # No procede: solo en la fecha de su ciclo (salvo que ya se haya
+    # reactivado para ese ciclo).
+    mapa_react = _max_por_identificador(data["reactivaciones_df"], "fechaRenovacionServicio")
     np_df = _limpiar_hoja(data["no_procede_base"])
     if not np_df.empty and "fechaRenovacionServicio" in np_df.columns:
         np_df = np_df[_a_fecha(np_df["fechaRenovacionServicio"]) == fecha]
         for m, i, n, c in zip(_norm(_col(np_df, "msisdn")), _norm(_col(np_df, "iccid")),
                               _col(np_df, "nombre"), _norm(_col(np_df, "codigoDistribuidora"))):
+            react = _buscar_max(mapa_react, m, i)
+            if react is not None and react > fecha - timedelta(days=DIA_MAXIMO):
+                continue
             filas.append({
                 "icc_id": i, "msisdn": m, "nombre": n,
                 "codigoDistribuidora": c, "motivo": "No procede",
@@ -522,7 +554,9 @@ def _describir(l):
     dia = f"{int(l['diaRecarga'])} de cada mes"
     if l["diaNuevo"]:
         dia += " (se guardará en la próxima revisión)"
-    proxima = _proxima_fecha(l["diaRecarga"], l["ultimaFecha"])
+    proxima = _proxima_fecha(l["diaRecarga"], l["ultimaRecarga"])
+    while proxima is not None and proxima <= l["ultimaFecha"]:
+        proxima = proxima + pd.DateOffset(months=1)
 
     return {
         "nombre": l["nombre"],
@@ -533,7 +567,8 @@ def _describir(l):
         "diaRecarga": dia,
         "proximaRecarga": str(proxima.date()) if proxima is not None else "",
         "origenDia": l["origenDia"],
-        "ultimoMovimiento": f"{l['ultimoOrigen']} {l['ultimaFecha'].date()}",
+        "ultimaRecarga": f"{l['origenRecarga']} {l['ultimaRecarga'].date()}",
+        "ultimaReactivacion": str(l["fechaReactivacion"].date()) if pd.notna(l["fechaReactivacion"]) else "",
         "estado": estado,
     }
 
